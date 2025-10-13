@@ -13,6 +13,12 @@
 (define-constant MIN_REPORTERS u3)
 (define-constant DEVIATION_THRESHOLD u1000)
 
+(define-constant ACCURACY_WEIGHT u40)
+(define-constant CONSISTENCY_WEIGHT u30)
+(define-constant RELIABILITY_WEIGHT u30)
+(define-constant MAX_SCORE u100)
+(define-constant PERFECT_DEVIATION u0)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var round-counter uint u0)
 
@@ -154,3 +160,66 @@
         (reporter-data (unwrap! (map-get? reporters reporter) ERR_NOT_REGISTERED)))
     (map-set reporters reporter (merge reporter-data {is-active: false}))
     (ok true)))
+
+
+(define-map reputation-scores principal {
+  score: uint,
+  total-reports: uint,
+  accurate-reports: uint,
+  last-calculation: uint
+})
+
+(define-read-only (get-reputation-score (reporter principal))
+  (map-get? reputation-scores reporter))
+
+(define-read-only (calculate-reputation (reporter principal))
+  (match (map-get? reporters reporter)
+    reporter-data
+      (let (
+        (total-reports (match (map-get? reputation-scores reporter)
+          rep-data (get total-reports rep-data)
+          u1))
+        (accurate-reports (match (map-get? reputation-scores reporter)
+          rep-data (get accurate-reports rep-data)
+          u0))
+        (slash-count (get slash-count reporter-data))
+        (accuracy-score (if (> total-reports u0)
+          (/ (* (/ (* accurate-reports u100) total-reports) ACCURACY_WEIGHT) u100)
+          u0))
+        (consistency-score (if (> total-reports u10)
+          CONSISTENCY_WEIGHT
+          (/ (* total-reports CONSISTENCY_WEIGHT) u10)))
+        (reliability-score (if (is-eq slash-count u0)
+          RELIABILITY_WEIGHT
+          (if (> slash-count u5)
+            u0
+            (/ (* (- u5 slash-count) RELIABILITY_WEIGHT) u5))))
+        (final-score (+ (+ accuracy-score consistency-score) reliability-score))
+      )
+      (ok final-score))
+    ERR_NOT_REGISTERED))
+
+(define-public (update-reputation-score (reporter principal) (was-accurate bool))
+  (let (
+    (current-data (map-get? reputation-scores reporter))
+    (new-total (+ (match current-data data (get total-reports data) u0) u1))
+    (new-accurate (+ (match current-data data (get accurate-reports data) u0) (if was-accurate u1 u0)))
+  )
+  (map-set reputation-scores reporter {
+    score: (unwrap-panic (calculate-reputation reporter)),
+    total-reports: new-total,
+    accurate-reports: new-accurate,
+    last-calculation: burn-block-height
+  })
+  (ok true)))
+
+(define-read-only (get-top-reporters (reporters-list (list 10 principal)))
+  (map get-reporter-with-score reporters-list))
+
+(define-private (get-reporter-with-score (reporter principal))
+  {
+    reporter: reporter,
+    score: (match (get-reputation-score reporter)
+      rep-data (get score rep-data)
+      u0)
+  })
