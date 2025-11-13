@@ -19,6 +19,14 @@
 (define-constant MAX_SCORE u100)
 (define-constant PERFECT_DEVIATION u0)
 
+(define-constant ERR_NO_BOUNTY_AVAILABLE (err u108))
+(define-constant ERR_BELOW_THRESHOLD (err u109))
+(define-constant MIN_PERFORMANCE_SCORE u70)
+(define-constant BOUNTY_CLAIM_COOLDOWN u1008)
+
+(define-data-var bounty-pool uint u0)
+(define-data-var total-bounties-paid uint u0)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var round-counter uint u0)
 
@@ -223,3 +231,61 @@
       rep-data (get score rep-data)
       u0)
   })
+
+
+(define-map bounty-claims principal {
+  total-claimed: uint,
+  last-claim: uint,
+  claim-count: uint
+})
+
+(define-read-only (get-bounty-pool)
+  (ok (var-get bounty-pool)))
+
+(define-read-only (get-bounty-claims (reporter principal))
+  (ok (map-get? bounty-claims reporter)))
+
+(define-read-only (calculate-bounty-amount (reporter principal))
+  (match (calculate-reputation reporter)
+    reputation-score
+      (if (>= reputation-score MIN_PERFORMANCE_SCORE)
+        (let ((pool (var-get bounty-pool))
+              (performance-multiplier (- reputation-score MIN_PERFORMANCE_SCORE))
+              (base-reward (/ pool u100)))
+          (ok (/ (* base-reward performance-multiplier) u30)))
+        (ok u0))
+    error-response (err error-response)))
+
+(define-public (fund-bounty-pool (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set bounty-pool (+ (var-get bounty-pool) amount))
+    (ok (var-get bounty-pool))))
+
+(define-public (claim-bounty-reward)
+  (let ((reporter tx-sender)
+        (current-height burn-block-height)
+        (reward-amount (unwrap! (calculate-bounty-amount reporter) ERR_BELOW_THRESHOLD))
+        (claim-data (map-get? bounty-claims reporter))
+        (last-claim-height (match claim-data data (get last-claim data) u0)))
+    
+    (asserts! (is-some (map-get? reporters reporter)) ERR_NOT_REGISTERED)
+    (asserts! (is-reporter-active reporter) ERR_UNAUTHORIZED)
+    (asserts! (> reward-amount u0) ERR_BELOW_THRESHOLD)
+    (asserts! (>= (- current-height last-claim-height) BOUNTY_CLAIM_COOLDOWN) ERR_REPORT_TOO_OLD)
+    (asserts! (>= (var-get bounty-pool) reward-amount) ERR_NO_BOUNTY_AVAILABLE)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender reporter)))
+    (var-set bounty-pool (- (var-get bounty-pool) reward-amount))
+    (var-set total-bounties-paid (+ (var-get total-bounties-paid) reward-amount))
+    
+    (map-set bounty-claims reporter {
+      total-claimed: (+ (match claim-data data (get total-claimed data) u0) reward-amount),
+      last-claim: current-height,
+      claim-count: (+ (match claim-data data (get claim-count data) u0) u1)
+    })
+    
+    (ok reward-amount)))
+
+(define-read-only (get-total-bounties-paid)
+  (ok (var-get total-bounties-paid)))
